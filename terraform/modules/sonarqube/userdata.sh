@@ -1,196 +1,123 @@
 #!/bin/bash
-set -euo pipefail
 
-export DEBIAN_FRONTEND=noninteractive
-
-echo "========== Updating System =========="
-apt-get update -y
-apt-get upgrade -y
-
-echo "========== Installing Dependencies =========="
-apt-get install -y \
-    unzip \
-    curl \
-    wget \
-    gnupg \
-    ca-certificates \
-    software-properties-common \
-    openjdk-21-jdk \
-    postgresql \
-    postgresql-contrib
-
-echo "========== Configuring Linux Kernel ========"
-
-cat <<EOF >> /etc/sysctl.conf
+cp /etc/sysctl.conf /root/sysctl.conf_backup
+cat <<EOT> /etc/sysctl.conf
 vm.max_map_count=262144
 fs.file-max=65536
-EOF
-
+EOT
 sysctl -p
 
-cat <<EOF >> /etc/security/limits.conf
-sonar   soft    nofile 65536
-sonar   hard    nofile 65536
-sonar   soft    nproc 4096
-sonar   hard    nproc 4096
-EOF
+cp /etc/security/limits.conf /root/sec_limit.conf_backup
+cat <<EOT> /etc/security/limits.conf
+sonarqube - nofile 65536
+sonarqube - nproc 4096
+EOT
 
-echo "========== Starting PostgreSQL =========="
+# === Java 21 (REQUIRED for SonarQube 26.4 / 2026 series) ===
+sudo apt-get update -y
+sudo apt-get install openjdk-21-jdk -y
+sudo update-alternatives --config java
+java -version
 
-systemctl enable postgresql
-systemctl start postgresql
+sudo apt update
 
-echo "========== Creating SonarQube Database =========="
+# === PostgreSQL (same as your original) ===
+wget -q https://www.postgresql.org/media/keys/ACCC4CF8.asc -O - | sudo apt-key add -
+sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt/ `lsb_release -cs`-pgdg main" >> /etc/apt/sources.list.d/pgdg.list'
+sudo apt install postgresql postgresql-contrib -y
 
-sudo -u postgres psql <<EOF
-CREATE USER sonar WITH ENCRYPTED PASSWORD 'admin123';
-CREATE DATABASE sonarqube OWNER sonar;
-GRANT ALL PRIVILEGES ON DATABASE sonarqube TO sonar;
-EOF
+sudo systemctl enable --now postgresql.service
 
-echo "========== Downloading SonarQube =========="
+sudo echo "postgres:admin123" | chpasswd
+runuser -l postgres -c "createuser sonar"
+sudo -i -u postgres psql -c "ALTER USER sonar WITH ENCRYPTED PASSWORD 'admin123';"
+sudo -i -u postgres psql -c "CREATE DATABASE sonarqube OWNER sonar;"
+sudo -i -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE sonarqube to sonar;"
 
-cd /tmp
+systemctl restart postgresql
 
-SONAR_VERSION="26.4.0.121862"
+# === SonarQube 26.4.0.121862 Community Build ===
+sudo mkdir -p /sonarqube/
+cd /sonarqube/
 
-curl -L \
-https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-${SONAR_VERSION}.zip \
--o sonarqube.zip
+# Correct download link for latest free Community Build
+sudo curl -O https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-26.4.0.121862.zip
 
-unzip -q sonarqube.zip -d /opt
+sudo apt-get install zip -y
+sudo unzip -o sonarqube-26.4.0.121862.zip -d /opt/
+sudo mv /opt/sonarqube-26.4.0.121862 /opt/sonarqube
 
-mv /opt/sonarqube-${SONAR_VERSION} /opt/sonarqube
+sudo groupadd sonar
+sudo useradd -c "SonarQube - User" -d /opt/sonarqube/ -g sonar sonar
+sudo chown sonar:sonar /opt/sonarqube/ -R
 
-echo "========== Creating Sonar User =========="
+# Important for new Elasticsearch 8.x in 26.x
+sudo chmod 1777 /tmp
 
-groupadd sonar || true
-
-useradd \
--r \
--d /opt/sonarqube \
--s /bin/bash \
--g sonar \
-sonar || true
-
-chown -R sonar:sonar /opt/sonarqube
-
-chmod -R 755 /opt/sonarqube
-
-chmod 1777 /tmp
-
-echo "========== Configuring SonarQube =========="
-
-cat <<EOF > /opt/sonarqube/conf/sonar.properties
-
+# === sonar.properties (updated memory for t2.medium) ===
+cp /opt/sonarqube/conf/sonar.properties /root/sonar.properties_backup
+cat <<EOT> /opt/sonarqube/conf/sonar.properties
 sonar.jdbc.username=sonar
 sonar.jdbc.password=admin123
 sonar.jdbc.url=jdbc:postgresql://localhost/sonarqube
-
 sonar.web.host=0.0.0.0
 sonar.web.port=9000
-
 sonar.web.javaAdditionalOpts=-server -Xmx1024m
-sonar.search.javaOpts=-Xms512m -Xmx512m
+sonar.search.javaOpts=-Xmx512m -Xms512m
+sonar.log.level=INFO
+sonar.path.logs=logs
+EOT
 
-EOF
-
-echo "========== Creating Systemd Service =========="
-
-cat <<EOF > /etc/systemd/system/sonarqube.service
-
+# === systemd service (same as original) ===
+cat <<EOT> /etc/systemd/system/sonarqube.service
 [Unit]
-Description=SonarQube Service
-After=network.target postgresql.service
-
+Description=SonarQube service
+After=syslog.target network.target
 [Service]
 Type=forking
-
-User=sonar
-Group=sonar
-
 ExecStart=/opt/sonarqube/bin/linux-x86-64/sonar.sh start
 ExecStop=/opt/sonarqube/bin/linux-x86-64/sonar.sh stop
-
+User=sonar
+Group=sonar
 Restart=always
-RestartSec=10
-
 LimitNOFILE=65536
 LimitNPROC=4096
-
 [Install]
 WantedBy=multi-user.target
-
-EOF
+EOT
 
 systemctl daemon-reload
+systemctl enable sonarqube.service
 
-systemctl enable sonarqube
-
-systemctl start sonarqube
-
-echo "========== Installing Nginx =========="
-
-apt-get install -y nginx
-
-rm -f /etc/nginx/sites-enabled/default
-rm -f /etc/nginx/sites-available/default
-
-cat <<EOF > /etc/nginx/sites-available/sonarqube
-server {
-
-    listen 80 default_server;
-    server_name _;
-
-    access_log /var/log/nginx/sonarqube.access.log;
-    error_log  /var/log/nginx/sonarqube.error.log;
-
+# === Nginx (same as your original) ===
+apt-get install nginx -y
+rm -rf /etc/nginx/sites-enabled/default
+rm -rf /etc/nginx/sites-available/default
+cat <<EOT> /etc/nginx/sites-available/sonarqube
+server{
+    listen 80;
+    server_name sonarqube.groophy.in;
+    access_log /var/log/nginx/sonar.access.log;
+    error_log /var/log/nginx/sonar.error.log;
     proxy_buffers 16 64k;
     proxy_buffer_size 128k;
-
     location / {
-
         proxy_pass http://127.0.0.1:9000;
-
-        proxy_http_version 1.1;
-
+        proxy_next_upstream error timeout invalid_header http_500 http_502 http_503 http_504;
+        proxy_redirect off;
+             
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-
-        proxy_connect_timeout 60;
-        proxy_send_timeout 60;
-        proxy_read_timeout 60;
+        proxy_set_header X-Forwarded-Proto http;
     }
-
 }
-EOF
-
+EOT
 ln -s /etc/nginx/sites-available/sonarqube /etc/nginx/sites-enabled/sonarqube
+systemctl enable nginx.service
 
-nginx -t
+sudo ufw allow 80,9000/tcp
 
-systemctl enable nginx
-
-systemctl restart nginx
-
-echo "========== Installation Complete =========="
-
-java -version
-
-systemctl status postgresql --no-pager
-
-systemctl status sonarqube --no-pager
-
-echo ""
-echo "==============================================="
-echo " SonarQube Installation Completed Successfully "
-echo ""
-echo " Access URL:"
-echo " http://<EC2-PUBLIC-IP>:9000"
-echo ""
-echo " Default Credentials:"
-echo " Username: admin"
-echo " Password: admin"
-echo "==============================================="
+echo "SonarQube 26.4.0.121862 installation completed. Rebooting in 15 seconds..."
+sleep 15
+reboot
